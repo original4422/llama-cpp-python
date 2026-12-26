@@ -114,3 +114,51 @@ def test_native_completion_keeps_request_id(client, stream):
     else:
         assert response.json()["usage"]["completion_tokens"] > 0
         assert response.json()["choices"][0]["text"]
+
+
+def test_request_id_middleware_with_mocked_model_loader(monkeypatch):
+    from unittest.mock import Mock
+
+    from llama_cpp.server.model import LlamaProxy
+
+    monkeypatch.setattr(
+        LlamaProxy,
+        "load_llama_from_model_settings",
+        staticmethod(lambda settings: Mock()),
+    )
+    app = create_app(Settings(model="dummy.gguf", api_key="test-key", verbose=False))
+
+    @app.get("/request-context")
+    async def request_context():
+        return {"request_id": context["X-Request-ID"]}
+
+    with TestClient(app) as test_client:
+        preserved = test_client.get(
+            "/request-context", headers={"X-Request-ID": "proxy-request-42"}
+        )
+        assert preserved.status_code == 200
+        assert preserved.headers["X-Request-ID"] == "proxy-request-42"
+        assert preserved.json()["request_id"] == "proxy-request-42"
+
+        generated = test_client.get("/request-context", headers={"X-Request-ID": ""})
+        assert generated.status_code == 200
+        generated_id = generated.headers["X-Request-ID"]
+        UUID(generated_id)
+        assert generated.json()["request_id"] == generated_id
+
+        denied = test_client.get(
+            "/v1/models", headers={"X-Request-ID": "proxy-request-42"}
+        )
+        assert denied.status_code == 401
+        assert denied.headers["X-Request-ID"] == "proxy-request-42"
+
+        allowed = test_client.get(
+            "/v1/models",
+            headers={
+                "X-Request-ID": "proxy-request-42",
+                "Authorization": "Bearer test-key",
+            },
+        )
+        assert allowed.status_code == 200
+        assert allowed.headers["X-Request-ID"] == "proxy-request-42"
+        assert allowed.json()["data"]
